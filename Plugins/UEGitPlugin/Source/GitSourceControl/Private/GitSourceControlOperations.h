@@ -1,4 +1,4 @@
-// Copyright (c) 2014-2020 Sebastien Rombauts (sebastien.rombauts@gmail.com)
+// Copyright (c) 2014-2022 Sebastien Rombauts (sebastien.rombauts@gmail.com)
 //
 // Distributed under the MIT License (MIT) (See accompanying file LICENSE.txt
 // or copy at http://opensource.org/licenses/MIT)
@@ -12,17 +12,15 @@
 #include "ISourceControlOperation.h"
 
 /**
- * Internal operation used to fetch from remote
- */
-class FGitFetch : public ISourceControlOperation
+ * Internal operation used to push local commits to configured remote origin
+*/
+class FGitPush : public ISourceControlOperation
 {
 public:
 	// ISourceControlOperation interface
 	virtual FName GetName() const override;
 
 	virtual FText GetInProgressString() const override;
-
-	bool bUpdateStatus = false;
 };
 
 /** Called when first activated on a project, and then at project load time.
@@ -36,8 +34,9 @@ public:
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
 	virtual bool UpdateStates() const override;
 
+public:
 	/** Temporary states for results */
-	TMap<const FString, FGitState> States;
+	TArray<FGitSourceControlState> States;
 };
 
 /** Lock (check-out) a set of files using Git LFS 2. */
@@ -50,8 +49,9 @@ public:
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
 	virtual bool UpdateStates() const override;
 
+public:
 	/** Temporary states for results */
-	TMap<const FString, FGitState> States;
+	TArray<FGitSourceControlState> States;
 };
 
 /** Commit (check-in) a set of files to the local depot. */
@@ -64,11 +64,12 @@ public:
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
 	virtual bool UpdateStates() const override;
 
+public:
 	/** Temporary states for results */
-	TMap<const FString, FGitState> States;
+	TArray<FGitSourceControlState> States;
 };
 
-/** Add an untracked file to revision control (so only a subset of the git add command). */
+/** Add an untraked file to source control (so only a subset of the git add command). */
 class FGitMarkForAddWorker : public IGitSourceControlWorker
 {
 public:
@@ -78,11 +79,12 @@ public:
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
 	virtual bool UpdateStates() const override;
 
+public:
 	/** Temporary states for results */
-	TMap<const FString, FGitState> States;
+	TArray<FGitSourceControlState> States;
 };
 
-/** Delete a file and remove it from revision control. */
+/** Delete a file and remove it from source control. */
 class FGitDeleteWorker : public IGitSourceControlWorker
 {
 public:
@@ -92,8 +94,9 @@ public:
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
 	virtual bool UpdateStates() const override;
 
+public:
 	/** Temporary states for results */
-	TMap<const FString, FGitState> States;
+	TArray<FGitSourceControlState> States;
 };
 
 /** Revert any change to a file to its state on the local depot. */
@@ -106,8 +109,9 @@ public:
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
 	virtual bool UpdateStates() const override;
 
+public:
 	/** Temporary states for results */
-	TMap<const FString, FGitState> States;
+	TArray<FGitSourceControlState> States;
 };
 
 /** Git pull --rebase to update branch from its configured remote */
@@ -120,11 +124,27 @@ public:
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
 	virtual bool UpdateStates() const override;
 
+public:
 	/** Temporary states for results */
-	TMap<const FString, FGitState> States;
+	TArray<FGitSourceControlState> States;
 };
 
-/** Get revision control status of files on local working copy. */
+/** Git push to publish branch for its configured remote */
+class FGitPushWorker : public IGitSourceControlWorker
+{
+public:
+	virtual ~FGitPushWorker() {}
+	// IGitSourceControlWorker interface
+	virtual FName GetName() const override;
+	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
+	virtual bool UpdateStates() const override;
+
+public:
+	/** Temporary states for results */
+	TArray<FGitSourceControlState> States;
+};
+
+/** Get source control status of files on local working copy. */
 class FGitUpdateStatusWorker : public IGitSourceControlWorker
 {
 public:
@@ -136,7 +156,7 @@ public:
 
 public:
 	/** Temporary states for results */
-	TMap<const FString, FGitState> States;
+	TArray<FGitSourceControlState> States;
 
 	/** Map of filenames to history */
 	TMap<FString, TGitSourceControlHistory> Histories;
@@ -152,8 +172,9 @@ public:
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
 	virtual bool UpdateStates() const override;
 
+public:
 	/** Temporary states for results */
-	TMap<const FString, FGitState> States;
+	TArray<FGitSourceControlState> States;
 };
 
 /** git add to mark a conflict as resolved */
@@ -164,49 +185,8 @@ public:
 	virtual FName GetName() const override;
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
 	virtual bool UpdateStates() const override;
-
-	/** Temporary states for results */
-	TMap<const FString, FGitState> States;
-};
-
-/** Git push to publish branch for its configured remote */
-class FGitFetchWorker : public IGitSourceControlWorker
-{
-public:
-	virtual ~FGitFetchWorker() {}
-	// IGitSourceControlWorker interface
-	virtual FName GetName() const override;
-	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
-	virtual bool UpdateStates() const override;
-
-	/** Temporary states for results */
-	TMap<const FString, FGitState> States;
-};
-
-#if ENGINE_MAJOR_VERSION == 5
-class FGitMoveToChangelistWorker : public IGitSourceControlWorker
-{
-public:
-	virtual ~FGitMoveToChangelistWorker() {}
-	// IGitSourceControlWorker interface
-	virtual FName GetName() const override;
-	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
-	virtual bool UpdateStates() const override;
 	
+private:
 	/** Temporary states for results */
-	TMap<const FString, FGitState> States;
+	TArray<FGitSourceControlState> States;
 };
-
-class FGitUpdateStagingWorker: public IGitSourceControlWorker
-{
-public:
-	virtual ~FGitUpdateStagingWorker() {}
-	// IGitSourceControlWorker interface
-	virtual FName GetName() const override;
-	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
-	virtual bool UpdateStates() const override;
-	
-	/** Temporary states for results */
-	TMap<const FString, FGitState> States;
-};
-#endif

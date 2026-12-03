@@ -1,18 +1,17 @@
-// Copyright (c) 2014-2020 Sebastien Rombauts (sebastien.rombauts@gmail.com)
+// Copyright (c) 2014-2022 Sebastien Rombauts (sebastien.rombauts@gmail.com)
 //
 // Distributed under the MIT License (MIT) (See accompanying file LICENSE.txt
 // or copy at http://opensource.org/licenses/MIT)
 
 #pragma once
 
-#include "Containers/UnrealString.h"
-#include "HAL/CriticalSection.h"
+#include "CoreMinimal.h"
 
-class GITSOURCECONTROL_API FGitSourceControlSettings
+class FGitSourceControlSettings
 {
 public:
 	/** Get the Git Binary Path */
-	const FString & GetBinaryPath() const;
+	const FString GetBinaryPath() const;
 
 	/** Set the Git Binary Path */
 	bool SetBinaryPath(const FString& InString);
@@ -29,6 +28,12 @@ public:
 	/** Set the username used by the Git LFS 2 File Locks server */
 	bool SetLfsUserName(const FString& InString);
 
+	/** Set whether Submit means Commit AND push (default true) */
+	bool SetIsPushAfterCommitEnabled(bool bCond);
+
+	/** Get whether Submit means Commit AND push (default true) */
+	bool IsPushAfterCommitEnabled() const;
+
 	/** Load settings from ini file */
 	void LoadSettings();
 
@@ -43,8 +48,11 @@ private:
 	FString BinaryPath;
 
 	/** Tells if using the Git LFS file Locking workflow */
-	bool bUsingGitLfsLocking = true;
+	bool bUsingGitLfsLocking;
 
 	/** Username used by the Git LFS 2 File Locks server */
 	FString LfsUserName;
+
+	/** Does Submit mean Commit AND push */
+	bool bIsPushAfterCommitEnabled = true;
 };

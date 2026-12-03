@@ -1,4 +1,4 @@
-// Copyright (c) 2014-2020 Sebastien Rombauts (sebastien.rombauts@gmail.com)
+// Copyright (c) 2014-2022 Sebastien Rombauts (sebastien.rombauts@gmail.com)
 //
 // Distributed under the MIT License (MIT) (See accompanying file LICENSE.txt
 // or copy at http://opensource.org/licenses/MIT)
@@ -9,8 +9,11 @@ public class GitSourceControl : ModuleRules
 {
 	public GitSourceControl(ReadOnlyTargetRules Target) : base(Target)
 	{
+		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+		PrivatePCHHeaderFile = "Private/GitSourceControlPrivatePCH.h";
+
 		PrivateDependencyModuleNames.AddRange(
-			new string[] {
+			new[] {
 				"Core",
 				"CoreUObject",
 				"Slate",
@@ -20,28 +23,13 @@ public class GitSourceControl : ModuleRules
 				"EditorStyle",
 				"UnrealEd",
 				"SourceControl",
-				"SourceControlWindows",
-				"Projects"
+				"Projects",
 			}
 		);
 
 		if (Target.Version.MajorVersion == 5)
 		{
 			PrivateDependencyModuleNames.Add("ToolMenus");
-		}
-
-		if (Target.Platform == UnrealTargetPlatform.Win64)
-		{
-			RuntimeDependencies.Add("$(PluginDir)/git-lfs.exe");
-		}
-		else if (Target.Platform == UnrealTargetPlatform.Mac)
-		{
-			RuntimeDependencies.Add("$(PluginDir)/git-lfs-mac-amd64");
-			RuntimeDependencies.Add("$(PluginDir)/git-lfs-mac-arm64");			
-		}
-		else if (Target.Platform == UnrealTargetPlatform.Linux)
-		{
-			RuntimeDependencies.Add("$(PluginDir)/git-lfs");
 		}
 	}
 }

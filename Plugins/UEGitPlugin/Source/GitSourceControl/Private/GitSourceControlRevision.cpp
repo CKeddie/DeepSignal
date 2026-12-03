@@ -1,4 +1,4 @@
-// Copyright (c) 2014-2023 Sebastien Rombauts (sebastien.rombauts@gmail.com)
+// Copyright (c) 2014-2022 Sebastien Rombauts (sebastien.rombauts@gmail.com)
 //
 // Distributed under the MIT License (MIT) (See accompanying file LICENSE.txt
 // or copy at http://opensource.org/licenses/MIT)
@@ -9,35 +9,27 @@
 #include "Misc/Paths.h"
 #include "Modules/ModuleManager.h"
 #include "GitSourceControlModule.h"
+#include "GitSourceControlProvider.h"
 #include "GitSourceControlUtils.h"
-#include "ISourceControlModule.h"
 
 #define LOCTEXT_NAMESPACE "GitSourceControl"
 
-#if ENGINE_MAJOR_VERSION >= 5
-bool FGitSourceControlRevision::Get( FString& InOutFilename, EConcurrency::Type InConcurrency ) const
+#if ENGINE_MAJOR_VERSION == 5
+bool FGitSourceControlRevision::Get(FString& InOutFilename, EConcurrency::Type InConcurrency /* = EConcurrency::Synchronous */) const
+#else
+bool FGitSourceControlRevision::Get(FString& InOutFilename) const
+#endif
 {
+#if ENGINE_MAJOR_VERSION == 5
 	if (InConcurrency != EConcurrency::Synchronous)
 	{
 		UE_LOG(LogSourceControl, Warning, TEXT("Only EConcurrency::Synchronous is tested/supported for this operation."));
 	}
-#else
-bool FGitSourceControlRevision::Get( FString& InOutFilename ) const
-{
 #endif
-	const FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
-	if (!GitSourceControl)
-	{
-		return false;
-	}
-	const FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
-	const FString PathToGitBinary = Provider.GetGitBinaryPath();
-	FString PathToRepositoryRoot = Provider.GetPathToRepositoryRoot();
-	// the repo root can be customised if in a plugin that has it's own repo
-	if (PathToRepoRoot.Len())
-	{
-		PathToRepositoryRoot = PathToRepoRoot;
-	}
+
+	FGitSourceControlModule& GitSourceControl = FModuleManager::GetModuleChecked<FGitSourceControlModule>("GitSourceControl");
+	const FString PathToGitBinary = GitSourceControl.AccessSettings().GetBinaryPath();
+	const FString PathToRepositoryRoot = GitSourceControl.GetProvider().GetPathToRepositoryRoot();
 
 	// if a filename for the temp file wasn't supplied generate a unique-ish one
 	if(InOutFilename.Len() == 0)
