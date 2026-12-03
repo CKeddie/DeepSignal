@@ -1,4 +1,4 @@
-// Copyright (c) 2014-2020 Sebastien Rombauts (sebastien.rombauts@gmail.com)
+// Copyright (c) 2014-2022 Sebastien Rombauts (sebastien.rombauts@gmail.com)
 //
 // Distributed under the MIT License (MIT) (See accompanying file LICENSE.txt
 // or copy at http://opensource.org/licenses/MIT)
@@ -29,8 +29,7 @@
 #include "FileHelpers.h"
 
 #include "Logging/MessageLog.h"
-#include "SourceControlHelpers.h"
-#include "SourceControlWindows.h"
+#include "UObject/Linker.h"
 
 #if ENGINE_MAJOR_VERSION == 5
 #include "ToolMenus.h"
@@ -38,22 +37,14 @@
 #include "ToolMenuMisc.h"
 #endif
 
-#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 6
-#include "EditorModeManager.h"
-#endif
-#include "UObject/Linker.h"
-
-static const FName GitSourceControlMenuTabName(TEXT("GitSourceControlMenu"));
-static const FName LevelEditorName(TEXT("LevelEditor"));
-
 #define LOCTEXT_NAMESPACE "GitSourceControl"
-
-TWeakPtr<SNotificationItem> FGitSourceControlMenu::OperationInProgressNotification;
 
 void FGitSourceControlMenu::Register()
 {
-#if ENGINE_MAJOR_VERSION >= 5
-    FToolMenuOwnerScoped SourceControlMenuOwner( GitSourceControlMenuTabName );
+	// Register the extension with the level editor
+
+#if ENGINE_MAJOR_VERSION == 5
+	FToolMenuOwnerScoped SourceControlMenuOwner("GitSourceControlMenu");
 	if (UToolMenus* ToolMenus = UToolMenus::Get())
 	{
 		UToolMenu* SourceControlMenu = ToolMenus->ExtendMenu("StatusBar.ToolBar.SourceControl");
@@ -62,8 +53,7 @@ void FGitSourceControlMenu::Register()
 		AddMenuExtension(Section);
 	}
 #else
-	// Register the extension with the level editor
-    FLevelEditorModule * LevelEditorModule = FModuleManager::GetModulePtr< FLevelEditorModule >( LevelEditorName );
+	FLevelEditorModule* LevelEditorModule = FModuleManager::GetModulePtr<FLevelEditorModule>("LevelEditor");
 	if (LevelEditorModule)
 	{
 		FLevelEditorModule::FLevelEditorMenuExtender ViewMenuExtender = FLevelEditorModule::FLevelEditorMenuExtender::CreateRaw(this, &FGitSourceControlMenu::OnExtendLevelEditorViewMenu);
@@ -76,14 +66,14 @@ void FGitSourceControlMenu::Register()
 
 void FGitSourceControlMenu::Unregister()
 {
-#if ENGINE_MAJOR_VERSION >= 5
+	// Unregister the level editor extensions
+#if ENGINE_MAJOR_VERSION == 5
 	if (UToolMenus* ToolMenus = UToolMenus::Get())
 	{
 		UToolMenus::Get()->UnregisterOwnerByName("GitSourceControlMenu");
 	}
 #else
-	// Unregister the level editor extensions
-    FLevelEditorModule * LevelEditorModule = FModuleManager::GetModulePtr< FLevelEditorModule >( LevelEditorName );
+	FLevelEditorModule* LevelEditorModule = FModuleManager::GetModulePtr<FLevelEditorModule>("LevelEditor");
 	if (LevelEditorModule)
 	{
 		LevelEditorModule->GetAllLevelEditorToolbarSourceControlMenuExtenders().RemoveAll([=](const FLevelEditorModule::FLevelEditorMenuExtender& Extender) { return Extender.GetHandle() == ViewMenuExtenderHandle; });
@@ -93,19 +83,9 @@ void FGitSourceControlMenu::Unregister()
 
 bool FGitSourceControlMenu::HaveRemoteUrl() const
 {
-	const FGitSourceControlModule& GitSourceControl = FGitSourceControlModule::Get();
-	return !GitSourceControl.GetProvider().GetRemoteUrl().IsEmpty();
-}
-
-bool FGitSourceControlMenu::CanCommit() const
-{
-	// The 'Submit Content' operation could lead to a world reload (in UEFN) that takes the user out of their selected editor mode.
-	// Piggy back on the 'CanAutoSave' functionality to determine if now is a good time to trigger a 'Submit Content' SCC operation.
-#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 6
-	return GLevelEditorModeTools().CanAutoSave() && FSourceControlWindows::CanChoosePackagesToCheckIn();
-#else
-	return true;
-#endif
+	const FGitSourceControlModule& GitSourceControl = FModuleManager::LoadModuleChecked<FGitSourceControlModule>("GitSourceControl");
+	const FGitSourceControlProvider& Provider = GitSourceControl.GetProvider();
+	return !Provider.GetRemoteUrl().IsEmpty();
 }
 
 /// Prompt to save or discard all packages
@@ -133,20 +113,102 @@ bool FGitSourceControlMenu::SaveDirtyPackages()
 	return bSaved;
 }
 
-// Ask the user if they want to stash any modification and try to unstash them afterward, which could lead to conflicts
+/// Find all packages in Content directory
+TArray<FString> FGitSourceControlMenu::ListAllPackages()
+{
+	TArray<FString> PackageRelativePaths;
+	FPackageName::FindPackagesInDirectory(PackageRelativePaths, *FPaths::ConvertRelativePathToFull(FPaths::ProjectContentDir()));
+
+	TArray<FString> PackageNames;
+	PackageNames.Reserve(PackageRelativePaths.Num());
+	for (const FString& Path : PackageRelativePaths)
+	{
+		FString PackageName;
+		FString FailureReason;
+		if (FPackageName::TryConvertFilenameToLongPackageName(Path, PackageName, &FailureReason))
+		{
+			PackageNames.Add(PackageName);
+		}
+		else
+		{
+			FMessageLog("SourceControl").Error(FText::FromString(FailureReason));
+		}
+	}
+
+	return PackageNames;
+}
+
+/// Unkink all loaded packages to allow to update them
+TArray<UPackage*> FGitSourceControlMenu::UnlinkPackages(const TArray<FString>& InPackageNames)
+{
+	TArray<UPackage*> LoadedPackages;
+
+	// Inspired from ContentBrowserUtils::SyncPathsFromSourceControl()
+	if (InPackageNames.Num() > 0)
+	{
+		// Form a list of loaded packages to reload...
+		LoadedPackages.Reserve(InPackageNames.Num());
+		for (const FString& PackageName : InPackageNames)
+		{
+			UPackage* Package = FindPackage(nullptr, *PackageName);
+			if (Package)
+			{
+				LoadedPackages.Emplace(Package);
+
+				// Detach the linkers of any loaded packages so that SCC can overwrite the files...
+				if (!Package->IsFullyLoaded())
+				{
+					FlushAsyncLoading();
+					Package->FullyLoad();
+				}
+				ResetLoaders(Package);
+			}
+		}
+		UE_LOG(LogSourceControl, Log, TEXT("Reseted Loader for %d Packages"), LoadedPackages.Num());
+	}
+
+	return LoadedPackages;
+}
+
+void FGitSourceControlMenu::ReloadPackages(TArray<UPackage*>& InPackagesToReload)
+{
+	UE_LOG(LogSourceControl, Log, TEXT("Reloading %d Packages..."), InPackagesToReload.Num());
+
+	// Syncing may have deleted some packages, so we need to unload those rather than re-load them...
+	TArray<UPackage*> PackagesToUnload;
+	InPackagesToReload.RemoveAll([&](UPackage* InPackage) -> bool
+	{
+		const FString PackageExtension = InPackage->ContainsMap() ? FPackageName::GetMapPackageExtension() : FPackageName::GetAssetPackageExtension();
+		const FString PackageFilename = FPackageName::LongPackageNameToFilename(InPackage->GetName(), PackageExtension);
+		if (!FPaths::FileExists(PackageFilename))
+		{
+			PackagesToUnload.Emplace(InPackage);
+			return true; // remove package
+		}
+		return false; // keep package
+	});
+
+	// Hot-reload the new packages...
+	UPackageTools::ReloadPackages(InPackagesToReload);
+
+	// Unload any deleted packages...
+	UPackageTools::UnloadPackages(PackagesToUnload);
+}
+
+// Ask the user if he wants to stash any modification and try to unstash them afterward, which could lead to conflicts
 bool FGitSourceControlMenu::StashAwayAnyModifications()
 {
 	bool bStashOk = true;
 
-	FGitSourceControlModule& GitSourceControl = FGitSourceControlModule::Get();
-	const FGitSourceControlProvider& Provider = GitSourceControl.GetProvider();
+	FGitSourceControlModule& GitSourceControl = FModuleManager::LoadModuleChecked<FGitSourceControlModule>("GitSourceControl");
+	FGitSourceControlProvider& Provider = GitSourceControl.GetProvider();
 	const FString& PathToRespositoryRoot = Provider.GetPathToRepositoryRoot();
-	const FString& PathToGitBinary = Provider.GetGitBinaryPath();
+	const FString& PathToGitBinary = GitSourceControl.AccessSettings().GetBinaryPath();
 	const TArray<FString> ParametersStatus{"--porcelain --untracked-files=no"};
 	TArray<FString> InfoMessages;
 	TArray<FString> ErrorMessages;
 	// Check if there is any modification to the working tree
-	const bool bStatusOk = GitSourceControlUtils::RunCommand(TEXT("status"), PathToGitBinary, PathToRespositoryRoot, ParametersStatus, FGitSourceControlModule::GetEmptyStringArray(), InfoMessages, ErrorMessages);
+	const bool bStatusOk = GitSourceControlUtils::RunCommand(TEXT("status"), PathToGitBinary, PathToRespositoryRoot, ParametersStatus, TArray<FString>(), InfoMessages, ErrorMessages);
 	if ((bStatusOk) && (InfoMessages.Num() > 0))
 	{
 		// Ask the user before stashing
@@ -155,7 +217,7 @@ bool FGitSourceControlMenu::StashAwayAnyModifications()
 		if (Choice == EAppReturnType::Ok)
 		{
 			const TArray<FString> ParametersStash{ "save \"Stashed by Unreal Engine Git Plugin\"" };
-			bStashMadeBeforeSync = GitSourceControlUtils::RunCommand(TEXT("stash"), PathToGitBinary, PathToRespositoryRoot, ParametersStash, FGitSourceControlModule::GetEmptyStringArray(), InfoMessages, ErrorMessages);
+			bStashMadeBeforeSync = GitSourceControlUtils::RunCommand(TEXT("stash"), PathToGitBinary, PathToRespositoryRoot, ParametersStash, TArray<FString>(), InfoMessages, ErrorMessages);
 			if (!bStashMadeBeforeSync)
 			{
 				FMessageLog SourceControlLog("SourceControl");
@@ -177,14 +239,14 @@ void FGitSourceControlMenu::ReApplyStashedModifications()
 {
 	if (bStashMadeBeforeSync)
 	{
-		FGitSourceControlModule& GitSourceControl = FGitSourceControlModule::Get();
+		FGitSourceControlModule& GitSourceControl = FModuleManager::LoadModuleChecked<FGitSourceControlModule>("GitSourceControl");
 		FGitSourceControlProvider& Provider = GitSourceControl.GetProvider();
 		const FString& PathToRespositoryRoot = Provider.GetPathToRepositoryRoot();
-		const FString& PathToGitBinary = Provider.GetGitBinaryPath();
+		const FString& PathToGitBinary = GitSourceControl.AccessSettings().GetBinaryPath();
 		const TArray<FString> ParametersStash{ "pop" };
 		TArray<FString> InfoMessages;
 		TArray<FString> ErrorMessages;
-		const bool bUnstashOk = GitSourceControlUtils::RunCommand(TEXT("stash"), PathToGitBinary, PathToRespositoryRoot, ParametersStash, FGitSourceControlModule::GetEmptyStringArray(), InfoMessages, ErrorMessages);
+		const bool bUnstashOk = GitSourceControlUtils::RunCommand(TEXT("stash"), PathToGitBinary, PathToRespositoryRoot, ParametersStash, TArray<FString>(), InfoMessages, ErrorMessages);
 		if (!bUnstashOk)
 		{
 			FMessageLog SourceControlLog("SourceControl");
@@ -202,27 +264,88 @@ void FGitSourceControlMenu::SyncClicked()
 		const bool bSaved = SaveDirtyPackages();
 		if (bSaved)
 		{
-			FGitSourceControlModule& GitSourceControl = FGitSourceControlModule::Get();
+			// Better way to do a pull/sync
+			// First fetch and check what files have really changed
+			// Then unload only the necessary packages instead of everything
+			// Then reload the changed package.
+			FGitSourceControlModule& GitSourceControl = FModuleManager::LoadModuleChecked<FGitSourceControlModule>("GitSourceControl");
 			FGitSourceControlProvider& Provider = GitSourceControl.GetProvider();
+			const FString& PathToRepositoryRoot = Provider.GetPathToRepositoryRoot();
+			const FString& PathToGitBinary = GitSourceControl.AccessSettings().GetBinaryPath();
 
-			// Launch a "Sync" operation
-			TSharedRef<FSync, ESPMode::ThreadSafe> SyncOperation = ISourceControlOperation::Create<FSync>();
-#if ENGINE_MAJOR_VERSION >= 5
-			const ECommandResult::Type Result = Provider.Execute(SyncOperation, FSourceControlChangelistPtr(), FGitSourceControlModule::GetEmptyStringArray(), EConcurrency::Asynchronous,
-																 FSourceControlOperationComplete::CreateRaw(this, &FGitSourceControlMenu::OnSourceControlOperationComplete));
-#else
-			const ECommandResult::Type Result = Provider.Execute(SyncOperation, FGitSourceControlModule::GetEmptyStringArray(), EConcurrency::Asynchronous,
-																 FSourceControlOperationComplete::CreateRaw(this, &FGitSourceControlMenu::OnSourceControlOperationComplete));
-#endif
-			if (Result == ECommandResult::Succeeded)
+			FString BranchName;
+			GitSourceControlUtils::GetBranchName(PathToGitBinary, PathToRepositoryRoot, BranchName);
+
+			FString DiffOrigin("..origin/");
+			DiffOrigin.Append(BranchName);
+
+			TArray<FString> ChangedFiles;
 			{
-				// Display an ongoing notification during the whole operation (packages will be reloaded at the completion of the operation)
-				DisplayInProgressNotification(SyncOperation->GetInProgressString());
+				TArray<FString> ErrorMessages;
+				TArray<FString> Parameters;
+				Parameters.Add(TEXT("--stat"));
+				Parameters.Add(TEXT("--name-only"));
+				Parameters.Add(DiffOrigin);
+
+				// Get changed files remote and on local commits (we need to determine which ones are local commits)
+				GitSourceControlUtils::RunCommand(TEXT("diff"), PathToGitBinary, PathToRepositoryRoot, Parameters, TArray<FString>(), ChangedFiles, ErrorMessages);
+
+				// Handle uncommitted changes
+				TArray<FString> LocalChangedFiles;
+				const TArray<FString> ParametersStatus{"--porcelain --untracked-files=no"};
+				GitSourceControlUtils::RunCommand(TEXT("status"), PathToGitBinary, PathToRepositoryRoot, ParametersStatus, TArray<FString>(), LocalChangedFiles, ErrorMessages);
+
+				for(FString& Filename: LocalChangedFiles)
+				{
+					if(Filename.StartsWith(" M") || Filename.StartsWith(" A"))
+					{
+						ChangedFiles.Add(Filename.RightChop(3));
+					}
+				}
+			}
+
+			// TODO: Handle local commits
+			TArray<FString> PackagesToUnlink;
+			for(FString& Filename: ChangedFiles)
+			{
+				FString AbsolutePath = FPaths::ConvertRelativePathToFull(PathToRepositoryRoot, Filename);
+				FString PackageName;
+				if(FPackageName::TryConvertFilenameToLongPackageName(AbsolutePath, PackageName))
+				{
+					UE_LOG(LogTemp, Warning, TEXT("%s - %s"), *AbsolutePath, *PackageName);
+					PackagesToUnlink.Add(PackageName);
+				}
+			}
+		
+			PackagesToReload = UnlinkPackages(PackagesToUnlink);
+			
+			// // Ask the user if he wants to stash any modification and try to unstash them afterward, which could lead to conflicts
+			const bool bStashed = StashAwayAnyModifications();
+			if (bStashed)
+			{
+				TSharedRef<FSync, ESPMode::ThreadSafe> SyncOperation = ISourceControlOperation::Create<FSync>();
+#if ENGINE_MAJOR_VERSION == 5
+				const ECommandResult::Type Result = Provider.Execute(SyncOperation, FSourceControlChangelistPtr(), TArray<FString>(), EConcurrency::Asynchronous, FSourceControlOperationComplete::CreateRaw(this, &FGitSourceControlMenu::OnSourceControlOperationComplete));
+#else
+				const ECommandResult::Type Result = Provider.Execute(SyncOperation, TArray<FString>(), EConcurrency::Asynchronous, FSourceControlOperationComplete::CreateRaw(this, &FGitSourceControlMenu::OnSourceControlOperationComplete));
+#endif
+				if (Result == ECommandResult::Succeeded)
+				{
+					// Display an ongoing notification during the whole operation (packages will be reloaded at the completion of the operation)
+					DisplayInProgressNotification(SyncOperation->GetInProgressString());
+				}
+				else
+				{
+					// Report failure with a notification and Reload all packages
+					DisplayFailureNotification(SyncOperation->GetName());
+					ReloadPackages(PackagesToReload);
+				}
 			}
 			else
 			{
-				// Report failure with a notification and Reload all packages
-				DisplayFailureNotification(SyncOperation->GetName());
+				FMessageLog SourceControlLog("SourceControl");
+				SourceControlLog.Warning(LOCTEXT("SourceControlMenu_Sync_Unsaved", "Stash away all modifications before attempting to Sync!"));
+				SourceControlLog.Notify();
 			}
 		}
 		else
@@ -235,23 +358,9 @@ void FGitSourceControlMenu::SyncClicked()
 	else
 	{
 		FMessageLog SourceControlLog("SourceControl");
-		SourceControlLog.Warning(LOCTEXT("SourceControlMenu_InProgress", "Revision control operation already in progress"));
+		SourceControlLog.Warning(LOCTEXT("SourceControlMenu_InProgress", "Source control operation already in progress"));
 		SourceControlLog.Notify();
 	}
-}
-
-void FGitSourceControlMenu::CommitClicked()
-{
-	if (OperationInProgressNotification.IsValid())
-	{
-		FMessageLog SourceControlLog("SourceControl");
-		SourceControlLog.Warning(LOCTEXT("SourceControlMenu_InProgress", "Revision control operation already in progress"));
-		SourceControlLog.Notify();
-		return;
-	}
-	
-	FLevelEditorModule & LevelEditorModule = FModuleManager::Get().LoadModuleChecked<FLevelEditorModule>("LevelEditor");
-	FSourceControlWindows::ChoosePackagesToCheckIn(nullptr);
 }
 
 void FGitSourceControlMenu::PushClicked()
@@ -259,13 +368,13 @@ void FGitSourceControlMenu::PushClicked()
 	if (!OperationInProgressNotification.IsValid())
 	{
 		// Launch a "Push" Operation
-		FGitSourceControlModule& GitSourceControl = FGitSourceControlModule::Get();
+		FGitSourceControlModule& GitSourceControl = FModuleManager::LoadModuleChecked<FGitSourceControlModule>("GitSourceControl");
 		FGitSourceControlProvider& Provider = GitSourceControl.GetProvider();
-		TSharedRef<FCheckIn, ESPMode::ThreadSafe> PushOperation = ISourceControlOperation::Create<FCheckIn>();
-#if ENGINE_MAJOR_VERSION >= 5
-		const ECommandResult::Type Result = Provider.Execute(PushOperation, FSourceControlChangelistPtr(), FGitSourceControlModule::GetEmptyStringArray(), EConcurrency::Asynchronous, FSourceControlOperationComplete::CreateRaw(this, &FGitSourceControlMenu::OnSourceControlOperationComplete));
+		TSharedRef<FGitPush, ESPMode::ThreadSafe> PushOperation = ISourceControlOperation::Create<FGitPush>();
+#if ENGINE_MAJOR_VERSION == 5
+		const ECommandResult::Type Result = Provider.Execute(PushOperation, FSourceControlChangelistPtr(), TArray<FString>(), EConcurrency::Asynchronous, FSourceControlOperationComplete::CreateRaw(this, &FGitSourceControlMenu::OnSourceControlOperationComplete));
 #else
-		const ECommandResult::Type Result = Provider.Execute(PushOperation, FGitSourceControlModule::GetEmptyStringArray(), EConcurrency::Asynchronous, FSourceControlOperationComplete::CreateRaw(this, &FGitSourceControlMenu::OnSourceControlOperationComplete));
+		const ECommandResult::Type Result = Provider.Execute(PushOperation, TArray<FString>(), EConcurrency::Asynchronous, FSourceControlOperationComplete::CreateRaw(this, &FGitSourceControlMenu::OnSourceControlOperationComplete));
 #endif
 		if (Result == ECommandResult::Succeeded)
 		{
@@ -281,140 +390,68 @@ void FGitSourceControlMenu::PushClicked()
 	else
 	{
 		FMessageLog SourceControlLog("SourceControl");
-		SourceControlLog.Warning(LOCTEXT("SourceControlMenu_InProgress", "Revision control operation already in progress"));
+		SourceControlLog.Warning(LOCTEXT("SourceControlMenu_InProgress", "Source control operation already in progress"));
 		SourceControlLog.Notify();
 	}
 }
 
 void FGitSourceControlMenu::RevertClicked()
 {
-	if (OperationInProgressNotification.IsValid())
+	if (!OperationInProgressNotification.IsValid())
 	{
-		FMessageLog SourceControlLog("SourceControl");
-		SourceControlLog.Warning(LOCTEXT("SourceControlMenu_InProgress", "Revision control operation already in progress"));
-		SourceControlLog.Notify();
-		return;
-	}
-
-	// Ask the user before reverting all!
-	const FText DialogText(LOCTEXT("SourceControlMenu_Revert_Ask", "Revert all modifications of the working tree?"));
-	const EAppReturnType::Type Choice = FMessageDialog::Open(EAppMsgType::OkCancel, DialogText);
-	if (Choice != EAppReturnType::Ok)
-	{
-		return;
-	}
-
-	// make sure we update the SCC status of all packages (this could take a long time, so we will run it as a background task)
-	const TArray<FString> Filenames = GitSourceControlUtils::GetSourceControlledAssetPaths();
-
-	ISourceControlProvider& SourceControlProvider = ISourceControlModule::Get().GetProvider();
-	FSourceControlOperationRef Operation = ISourceControlOperation::Create<FUpdateStatus>();
-#if ENGINE_MAJOR_VERSION >= 5
-	SourceControlProvider.Execute(Operation, FSourceControlChangelistPtr(), Filenames, EConcurrency::Asynchronous, FSourceControlOperationComplete::CreateStatic(&FGitSourceControlMenu::RevertAllCallback));
-#else
-	SourceControlProvider.Execute(Operation, Filenames, EConcurrency::Asynchronous, FSourceControlOperationComplete::CreateStatic(&FGitSourceControlMenu::RevertAllCallback));
-#endif
-
-	FNotificationInfo Info(LOCTEXT("SourceControlMenuRevertAll", "Checking for assets to revert..."));
-	Info.bFireAndForget = false;
-	Info.ExpireDuration = 0.0f;
-	Info.FadeOutDuration = 1.0f;
-
-	if (SourceControlProvider.CanCancelOperation(Operation))
-	{
-		Info.ButtonDetails.Add(FNotificationButtonInfo(
-			LOCTEXT("SourceControlMenuRevertAll_CancelButton", "Cancel"),
-			LOCTEXT("SourceControlMenuRevertAll_CancelButtonTooltip", "Cancel the revert operation."),
-			FSimpleDelegate::CreateStatic(&FGitSourceControlMenu::RevertAllCancelled, Operation)
-		));
-	}
-
-	OperationInProgressNotification = FSlateNotificationManager::Get().AddNotification(Info);
-	if (OperationInProgressNotification.IsValid())
-	{
-		OperationInProgressNotification.Pin()->SetCompletionState(SNotificationItem::CS_Pending);
-	}
-}
-
-void FGitSourceControlMenu::RevertAllCallback(const FSourceControlOperationRef& InOperation, ECommandResult::Type InResult)
-{
-	if (InResult != ECommandResult::Succeeded)
-	{
-		return;
-	}
-
-	// Get a list of all the checked out packages
-	TArray<FString> PackageNames;
-	TArray<UPackage*> LoadedPackages;
-	TMap<FString, FSourceControlStatePtr> PackageStates;
-	FEditorFileUtils::FindAllSubmittablePackageFiles(PackageStates, true);
-
-	for (TMap<FString, FSourceControlStatePtr>::TConstIterator PackageIter(PackageStates); PackageIter; ++PackageIter)
-	{
-		const FString PackageName = *PackageIter.Key();
-		const FSourceControlStatePtr CurPackageSCCState = PackageIter.Value();
-
-		UPackage* Package = FindPackage(nullptr, *PackageName);
-		if (Package != nullptr)
+		// Ask the user before reverting all!
+		const FText DialogText(LOCTEXT("SourceControlMenu_Revert_Ask", "Revert all modifications of the working tree?"));
+		const EAppReturnType::Type Choice = FMessageDialog::Open(EAppMsgType::OkCancel, DialogText);
+		if (Choice == EAppReturnType::Ok)
 		{
-			LoadedPackages.Add(Package);
+			// NOTE No need to force the user to SaveDirtyPackages(); since he will be presented with a choice by the Editor
 
-			if (!Package->IsFullyLoaded())
-			{
-				FlushAsyncLoading();
-				Package->FullyLoad();
-			}
-			ResetLoaders(Package);
-		}
+			// Find and Unlink all packages in Content directory to allow to update them
+			PackagesToReload = UnlinkPackages(ListAllPackages());
 
-		PackageNames.Add(PackageName);
-	}
-
-	const auto FileNames = SourceControlHelpers::PackageFilenames(PackageNames);
-
-	// Launch a "Revert" Operation
-	FGitSourceControlModule& GitSourceControl = FGitSourceControlModule::Get();
-	FGitSourceControlProvider& Provider = GitSourceControl.GetProvider();
-	const TSharedRef<FRevert, ESPMode::ThreadSafe> RevertOperation = ISourceControlOperation::Create<FRevert>();
-#if ENGINE_MAJOR_VERSION >= 5
-	const auto Result = Provider.Execute(RevertOperation, FSourceControlChangelistPtr(), FileNames);
+			// Launch a "Revert" Operation
+			FGitSourceControlModule& GitSourceControl = FModuleManager::LoadModuleChecked<FGitSourceControlModule>("GitSourceControl");
+			FGitSourceControlProvider& Provider = GitSourceControl.GetProvider();
+			TSharedRef<FRevert, ESPMode::ThreadSafe> RevertOperation = ISourceControlOperation::Create<FRevert>();
+#if ENGINE_MAJOR_VERSION == 5
+			const ECommandResult::Type Result = Provider.Execute(RevertOperation, FSourceControlChangelistPtr(), TArray<FString>(), EConcurrency::Asynchronous, FSourceControlOperationComplete::CreateRaw(this, &FGitSourceControlMenu::OnSourceControlOperationComplete));
 #else
-	const auto Result = Provider.Execute(RevertOperation, FileNames);
+			const ECommandResult::Type Result = Provider.Execute(RevertOperation, TArray<FString>(), EConcurrency::Asynchronous, FSourceControlOperationComplete::CreateRaw(this, &FGitSourceControlMenu::OnSourceControlOperationComplete));
 #endif
-
-	RemoveInProgressNotification();
-	if (Result != ECommandResult::Succeeded)
-	{
-		DisplayFailureNotification(TEXT("Revert"));
+			if (Result == ECommandResult::Succeeded)
+			{
+				// Display an ongoing notification during the whole operation
+				DisplayInProgressNotification(RevertOperation->GetInProgressString());
+			}
+			else
+			{
+				// Report failure with a notification and Reload all packages
+				DisplayFailureNotification(RevertOperation->GetName());
+				ReloadPackages(PackagesToReload);
+			}
+		}
 	}
 	else
 	{
-		DisplaySucessNotification(TEXT("Revert"));
+		FMessageLog SourceControlLog("SourceControl");
+		SourceControlLog.Warning(LOCTEXT("SourceControlMenu_InProgress", "Source control operation already in progress"));
+		SourceControlLog.Notify();
 	}
-
-	GitSourceControlUtils::ReloadPackages(LoadedPackages);
-#if ENGINE_MAJOR_VERSION >= 5
-	Provider.Execute(ISourceControlOperation::Create<FUpdateStatus>(), FSourceControlChangelistPtr(), FGitSourceControlModule::GetEmptyStringArray(), EConcurrency::Asynchronous);
-#else
-	Provider.Execute(ISourceControlOperation::Create<FUpdateStatus>(), FGitSourceControlModule::GetEmptyStringArray(), EConcurrency::Asynchronous);
-#endif
 }
 
 void FGitSourceControlMenu::RefreshClicked()
 {
 	if (!OperationInProgressNotification.IsValid())
 	{
-		FGitSourceControlModule& GitSourceControl = FGitSourceControlModule::Get();
+		// Launch an "UpdateStatus" Operation
+		FGitSourceControlModule& GitSourceControl = FModuleManager::LoadModuleChecked<FGitSourceControlModule>("GitSourceControl");
 		FGitSourceControlProvider& Provider = GitSourceControl.GetProvider();
-		// Launch an "GitFetch" Operation
-		TSharedRef<FGitFetch, ESPMode::ThreadSafe> RefreshOperation = ISourceControlOperation::Create<FGitFetch>();
-		RefreshOperation->bUpdateStatus = true;
-#if ENGINE_MAJOR_VERSION >= 5
-		const ECommandResult::Type Result = Provider.Execute(RefreshOperation, FSourceControlChangelistPtr(), FGitSourceControlModule::GetEmptyStringArray(), EConcurrency::Asynchronous,
-															 FSourceControlOperationComplete::CreateRaw(this, &FGitSourceControlMenu::OnSourceControlOperationComplete));
+		TSharedRef<FUpdateStatus, ESPMode::ThreadSafe> RefreshOperation = ISourceControlOperation::Create<FUpdateStatus>();
+		RefreshOperation->SetCheckingAllFiles(true);
+#if ENGINE_MAJOR_VERSION == 5
+		const ECommandResult::Type Result = Provider.Execute(RefreshOperation, FSourceControlChangelistPtr(), TArray<FString>(), EConcurrency::Asynchronous, FSourceControlOperationComplete::CreateRaw(this, &FGitSourceControlMenu::OnSourceControlOperationComplete));
 #else
-		const ECommandResult::Type Result = Provider.Execute(RefreshOperation, FGitSourceControlModule::GetEmptyStringArray(), EConcurrency::Asynchronous,
-															 FSourceControlOperationComplete::CreateRaw(this, &FGitSourceControlMenu::OnSourceControlOperationComplete));
+		const ECommandResult::Type Result = Provider.Execute(RefreshOperation, TArray<FString>(), EConcurrency::Asynchronous, FSourceControlOperationComplete::CreateRaw(this, &FGitSourceControlMenu::OnSourceControlOperationComplete));
 #endif
 		if (Result == ECommandResult::Succeeded)
 		{
@@ -430,7 +467,7 @@ void FGitSourceControlMenu::RefreshClicked()
 	else
 	{
 		FMessageLog SourceControlLog("SourceControl");
-		SourceControlLog.Warning(LOCTEXT("SourceControlMenu_InProgress", "Revision control operation already in progress"));
+		SourceControlLog.Warning(LOCTEXT("SourceControlMenu_InProgress", "Source control operation already in progress"));
 		SourceControlLog.Notify();
 	}
 }
@@ -450,19 +487,6 @@ void FGitSourceControlMenu::DisplayInProgressNotification(const FText& InOperati
 			OperationInProgressNotification.Pin()->SetCompletionState(SNotificationItem::CS_Pending);
 		}
 	}
-}
-
-void FGitSourceControlMenu::RevertAllCancelled(FSourceControlOperationRef InOperation)
-{
-	ISourceControlProvider& SourceControlProvider = ISourceControlModule::Get().GetProvider();
-	SourceControlProvider.CancelOperation(InOperation);
-
-	if (OperationInProgressNotification.IsValid())
-	{
-		OperationInProgressNotification.Pin()->ExpireAndFadeout();
-	}
-
-	OperationInProgressNotification.Reset();
 }
 
 // Remove the ongoing notification at the end of the operation
@@ -489,11 +513,8 @@ void FGitSourceControlMenu::DisplaySucessNotification(const FName& InOperationNa
 #else
 	Info.Image = FEditorStyle::GetBrush(TEXT("NotificationList.SuccessImage"));
 #endif
-	
 	FSlateNotificationManager::Get().AddNotification(Info);
-#if UE_BUILD_DEBUG
 	UE_LOG(LogSourceControl, Log, TEXT("%s"), *NotificationText.ToString());
-#endif
 }
 
 // Display a temporary failure notification at the end of the operation
@@ -518,7 +539,7 @@ void FGitSourceControlMenu::OnSourceControlOperationComplete(const FSourceContro
 		// Unstash any modifications if a stash was made at the beginning of the Sync operation
 		ReApplyStashedModifications();
 		// Reload packages that where unlinked at the beginning of the Sync/Revert operation
-		GitSourceControlUtils::ReloadPackages(PackagesToReload);
+		ReloadPackages(PackagesToReload);
 	}
 
 	// Report result with a notification
@@ -532,36 +553,19 @@ void FGitSourceControlMenu::OnSourceControlOperationComplete(const FSourceContro
 	}
 }
 
-#if ENGINE_MAJOR_VERSION >= 5
+#if ENGINE_MAJOR_VERSION == 5
 void FGitSourceControlMenu::AddMenuExtension(FToolMenuSection& Builder)
 #else
 void FGitSourceControlMenu::AddMenuExtension(FMenuBuilder& Builder)
 #endif
 {
-	// UE 5.6 doesn't show the Submit Content button if changelists are enabled
-#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 6
-	const FGitSourceControlProvider& Provider = FGitSourceControlModule::Get().GetProvider();
-	if (Provider.UsesChangelists())
-	{
-		Builder.AddMenuEntry(
-			"CommitAndPush",
-			LOCTEXT("GitCommit",				"Submit Content"),
-			LOCTEXT("GitPushTooltip",		"Opens a dialog with check in options for content and levels."),
-			FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Actions.Submit"),
-			FUIAction(
-				FExecuteAction::CreateRaw(this, &FGitSourceControlMenu::CommitClicked),
-				FCanExecuteAction::CreateRaw(this, &FGitSourceControlMenu::CanCommit)
-			)
-		);
-	}
-#endif
-	
 	Builder.AddMenuEntry(
-#if ENGINE_MAJOR_VERSION >= 5
+#if ENGINE_MAJOR_VERSION == 5
 		"GitPush",
 #endif
-		LOCTEXT("GitPush",				"Push pending local commits"),
-		LOCTEXT("GitPushTooltip",		"Push all pending local commits to the remote server."),
+
+		LOCTEXT("GitPush",				"Push"),
+		LOCTEXT("GitPushTooltip",		"Push all local commits to the remote server."),
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 1
 		FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Actions.Submit"),
 #else
@@ -574,10 +578,10 @@ void FGitSourceControlMenu::AddMenuExtension(FMenuBuilder& Builder)
 	);
 
 	Builder.AddMenuEntry(
-#if ENGINE_MAJOR_VERSION >= 5
+#if ENGINE_MAJOR_VERSION == 5
 		"GitSync",
 #endif
-		LOCTEXT("GitSync",				"Pull"),
+		LOCTEXT("GitSync",				"Sync/Pull"),
 		LOCTEXT("GitSyncTooltip",		"Update all files in the local repository to the latest version of the remote server."),
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 1
 		FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Actions.Sync"),
@@ -591,7 +595,7 @@ void FGitSourceControlMenu::AddMenuExtension(FMenuBuilder& Builder)
 	);
 
 	Builder.AddMenuEntry(
-#if ENGINE_MAJOR_VERSION >= 5
+#if ENGINE_MAJOR_VERSION == 5
 		"GitRevert",
 #endif
 		LOCTEXT("GitRevert",			"Revert"),
@@ -608,11 +612,11 @@ void FGitSourceControlMenu::AddMenuExtension(FMenuBuilder& Builder)
 	);
 
 	Builder.AddMenuEntry(
-#if ENGINE_MAJOR_VERSION >= 5
+#if ENGINE_MAJOR_VERSION == 5
 		"GitRefresh",
 #endif
 		LOCTEXT("GitRefresh",			"Refresh"),
-		LOCTEXT("GitRefreshTooltip",	"Update the revision control status of all files in the local repository."),
+		LOCTEXT("GitRefreshTooltip",	"Update the source control status of all files in the local repository."),
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 1
 		FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Actions.Refresh"),
 #else
@@ -625,7 +629,7 @@ void FGitSourceControlMenu::AddMenuExtension(FMenuBuilder& Builder)
 	);
 }
 
-#if ENGINE_MAJOR_VERSION < 5
+#if ENGINE_MAJOR_VERSION == 4
 TSharedRef<FExtender> FGitSourceControlMenu::OnExtendLevelEditorViewMenu(const TSharedRef<FUICommandList> CommandList)
 {
 	TSharedRef<FExtender> Extender(new FExtender());
